@@ -216,7 +216,6 @@ function tocarSomConclusao() {
       ctx.resume();
     }
 
-    // Dois tons curtos e leves: Dó5 -> Sol5
     const notas = [523.25, 783.99];
     const agora = ctx.currentTime;
 
@@ -366,13 +365,15 @@ function calcularNivel(xp) {
 }
 
 function obterXpPorRanking(jogador, tipoRanking) {
+  if (tipoRanking === 'dia') return jogador.xp_dia ?? 0;
   if (tipoRanking === 'semana') return jogador.xp_semana ?? 0;
   if (tipoRanking === 'mes') return jogador.xp_mes ?? 0;
   if (tipoRanking === 'ano') return jogador.xp_ano ?? 0;
   return jogador.xp ?? 0;
 }
 
-function normalizarPerfil(registro, semanaAtual, mesAtual, anoAtual) {
+function normalizarPerfil(registro, diaAtual, semanaAtual, mesAtual, anoAtual) {
+  const mudouDia = registro.dia_id && registro.dia_id !== diaAtual;
   const mudouSemana = registro.semana_id && registro.semana_id !== semanaAtual;
   const mudouMes = registro.mes_id && registro.mes_id !== mesAtual;
   const mudouAno = registro.ano_id && registro.ano_id !== anoAtual;
@@ -388,10 +389,12 @@ function normalizarPerfil(registro, semanaAtual, mesAtual, anoAtual) {
   return {
     ...registro,
     xp: registro.xp ?? 0,
+    xp_dia: mudouDia ? 0 : (registro.xp_dia ?? 0),
     xp_semana: mudouSemana ? 0 : (registro.xp_semana ?? 0),
     xp_mes: xpMesAtual,
     xp_ano: mudouAno ? 0 : (registro.xp_ano ?? 0),
     tarefas_concluidas: registro.tarefas_concluidas ?? 0,
+    tarefas_dia: mudouDia ? 0 : (registro.tarefas_dia ?? 0),
     tarefas_semana: mudouSemana ? 0 : (registro.tarefas_semana ?? 0),
     tarefas_mes: tarefasMesAtual,
     tarefas_ano: mudouAno ? 0 : (registro.tarefas_ano ?? 0),
@@ -404,10 +407,22 @@ function normalizarPerfil(registro, semanaAtual, mesAtual, anoAtual) {
       ...historicoBase,
       [mesAtual]: historicoBase[mesAtual] || { xp: xpMesAtual, tarefas: tarefasMesAtual }
     },
+    dia_id: diaAtual,
     semana_id: semanaAtual,
     mes_id: mesAtual,
     ano_id: anoAtual
   };
+}
+
+function ehTarefaConcluidaDeDiaAnterior(tarefa, diaAtual) {
+  if (!tarefa || !tarefa.concluida) return false;
+  if (tarefa.concluida_em_dia) {
+    return tarefa.concluida_em_dia !== diaAtual;
+  }
+  const dataReferencia = tarefa.atualizada_em || tarefa.criada_em;
+  if (!dataReferencia) return false;
+  const diaTarefa = obterChaveDiaLocal(new Date(dataReferencia));
+  return diaTarefa !== diaAtual;
 }
 
 export default function App() {
@@ -431,6 +446,7 @@ export default function App() {
   const audioCtxRef = useRef(null);
   const intervaloTrilhaRef = useRef(null);
   const passoAcordeRef = useRef(0);
+  const removendoIdRef = useRef(null);
 
   const [modoAuth, setModoAuth] = useState('login');
   const [nomeCadastro, setNomeCadastro] = useState('');
@@ -440,7 +456,7 @@ export default function App() {
   const [enviandoAuth, setEnviandoAuth] = useState(false);
 
   const [abaAtiva, setAbaAtiva] = useState('tarefas');
-  const [tipoRanking, setTipoRanking] = useState('total');
+  const [tipoRanking, setTipoRanking] = useState('dia');
 
   const anoCorrente = obterChaveAnoLocal();
   const [anoConsulta, setAnoConsulta] = useState(anoCorrente);
@@ -544,6 +560,7 @@ export default function App() {
     if (!supabase || !idUsuario) return;
 
     try {
+      const diaAtual = obterChaveDiaLocal();
       const semanaAtual = obterChaveSegundaFeira();
       const mesAtual = obterChaveMesLocal();
       const anoAtual = obterChaveAnoLocal();
@@ -563,8 +580,15 @@ export default function App() {
         return;
       }
 
-      const perfilNormalizado = normalizarPerfil(registroPerfil, semanaAtual, mesAtual, anoAtual);
+      const perfilNormalizado = normalizarPerfil(
+        registroPerfil,
+        diaAtual,
+        semanaAtual,
+        mesAtual,
+        anoAtual
+      );
       const precisouReset =
+        registroPerfil.dia_id !== diaAtual ||
         registroPerfil.semana_id !== semanaAtual ||
         registroPerfil.mes_id !== mesAtual ||
         registroPerfil.ano_id !== anoAtual ||
@@ -574,13 +598,16 @@ export default function App() {
         await supabase
           .from('perfis')
           .update({
+            xp_dia: perfilNormalizado.xp_dia,
             xp_semana: perfilNormalizado.xp_semana,
             xp_mes: perfilNormalizado.xp_mes,
             xp_ano: perfilNormalizado.xp_ano,
+            tarefas_dia: perfilNormalizado.tarefas_dia,
             tarefas_semana: perfilNormalizado.tarefas_semana,
             tarefas_mes: perfilNormalizado.tarefas_mes,
             tarefas_ano: perfilNormalizado.tarefas_ano,
             historico_mensal: perfilNormalizado.historico_mensal,
+            dia_id: diaAtual,
             semana_id: semanaAtual,
             mes_id: mesAtual,
             ano_id: anoAtual,
@@ -598,7 +625,32 @@ export default function App() {
         .order('criada_em', { ascending: false });
 
       if (erroTarefas) throw erroTarefas;
-      setTarefas(listaTarefas || []);
+
+      const todasTarefas = listaTarefas || [];
+      const concluidasAntigas = todasTarefas.filter((t) =>
+        ehTarefaConcluidaDeDiaAnterior(t, diaAtual)
+      );
+      const tarefasAtuais = todasTarefas.filter(
+        (t) => !ehTarefaConcluidaDeDiaAnterior(t, diaAtual)
+      );
+
+      if (concluidasAntigas.length > 0) {
+        const idsAntigos = concluidasAntigas.map((t) => t.id);
+        await supabase
+          .from('tarefas')
+          .delete()
+          .in('id', idsAntigos)
+          .eq('usuario_id', idUsuario);
+        mostrarAviso(
+          `${concluidasAntigas.length} ${
+            concluidasAntigas.length === 1
+              ? 'missão concluída de ontem foi limpa'
+              : 'missões concluídas de ontem foram limpas'
+          }.`
+        );
+      }
+
+      setTarefas(tarefasAtuais);
 
       const { data: relacoes, error: erroAmizades } = await supabase
         .from('amizades')
@@ -643,7 +695,7 @@ export default function App() {
       const amigosReais = Array.from(aceitasIds)
         .map((idAmigo) => perfisMap.get(idAmigo))
         .filter(Boolean)
-        .map((p) => normalizarPerfil(p, semanaAtual, mesAtual, anoAtual));
+        .map((p) => normalizarPerfil(p, diaAtual, semanaAtual, mesAtual, anoAtual));
 
       setAmigos(amigosReais);
 
@@ -732,6 +784,7 @@ export default function App() {
           throw new Error(`O usuário ${handleLimpo} já existe. Escolha outro ou faça login.`);
         }
 
+        const diaAtual = obterChaveDiaLocal();
         const semanaAtual = obterChaveSegundaFeira();
         const mesAtual = obterChaveMesLocal();
         const anoAtual = obterChaveAnoLocal();
@@ -743,10 +796,12 @@ export default function App() {
             handle: handleLimpo,
             senha_hash: senhaHash,
             xp: 0,
+            xp_dia: 0,
             xp_semana: 0,
             xp_mes: 0,
             xp_ano: 0,
             tarefas_concluidas: 0,
+            tarefas_dia: 0,
             tarefas_semana: 0,
             tarefas_mes: 0,
             tarefas_ano: 0,
@@ -756,6 +811,7 @@ export default function App() {
             historico_mensal: {
               [mesAtual]: { xp: 0, tarefas: 0 }
             },
+            dia_id: diaAtual,
             semana_id: semanaAtual,
             mes_id: mesAtual,
             ano_id: anoAtual
@@ -841,11 +897,18 @@ export default function App() {
     const deltaXp = vaiConcluir ? tarefa.xp : -tarefa.xp;
     const deltaConcluidas = vaiConcluir ? 1 : -1;
 
+    const diaAtual = obterChaveDiaLocal();
     const semanaAtual = obterChaveSegundaFeira();
     const mesAtual = obterChaveMesLocal();
     const anoAtual = obterChaveAnoLocal();
 
-    const perfilBase = normalizarPerfil(perfil, semanaAtual, mesAtual, anoAtual);
+    const perfilBase = normalizarPerfil(
+      perfil,
+      diaAtual,
+      semanaAtual,
+      mesAtual,
+      anoAtual
+    );
 
     let proximoStreak = perfilBase.streak_dias ?? 0;
     let proximaDataStreak = perfilBase.ultima_data_streak || '';
@@ -856,7 +919,7 @@ export default function App() {
     const marcosJaPremiados = [...(perfilBase.marcos_streak_premiados || [])];
 
     if (vaiConcluir) {
-      const resStreak = calcularNovoStreak(perfilBase);
+      const resStreak = calcularNovoStreak(perfilBase, diaAtual);
       proximoStreak = resStreak.streakDias;
       proximaDataStreak = resStreak.ultimaDataStreak;
       subiuStreak = resStreak.incrementouHoje;
@@ -871,11 +934,13 @@ export default function App() {
 
     const variacaoTotalXp = deltaXp + bonusMarcoXp;
     const novoXp = Math.max(0, (perfilBase.xp ?? 0) + variacaoTotalXp);
+    const novoXpDia = Math.max(0, (perfilBase.xp_dia ?? 0) + variacaoTotalXp);
     const novoXpSemana = Math.max(0, (perfilBase.xp_semana ?? 0) + variacaoTotalXp);
     const novoXpMes = Math.max(0, (perfilBase.xp_mes ?? 0) + variacaoTotalXp);
     const novoXpAno = Math.max(0, (perfilBase.xp_ano ?? 0) + variacaoTotalXp);
 
     const novasConcluidas = Math.max(0, (perfilBase.tarefas_concluidas ?? 0) + deltaConcluidas);
+    const novasDia = Math.max(0, (perfilBase.tarefas_dia ?? 0) + deltaConcluidas);
     const novasSemana = Math.max(0, (perfilBase.tarefas_semana ?? 0) + deltaConcluidas);
     const novasMes = Math.max(0, (perfilBase.tarefas_mes ?? 0) + deltaConcluidas);
     const novasAno = Math.max(0, (perfilBase.tarefas_ano ?? 0) + deltaConcluidas);
@@ -890,11 +955,25 @@ export default function App() {
     const nivelAntes = calcularNivel(perfilBase.xp).nivel;
     const nivelDepois = calcularNivel(novoXp).nivel;
 
-    const { error: erroTarefa } = await supabase
+    const payloadTarefa = vaiConcluir
+      ? { concluida: true, concluida_em_dia: diaAtual }
+      : { concluida: false, concluida_em_dia: null };
+
+    let { error: erroTarefa } = await supabase
       .from('tarefas')
-      .update({ concluida: vaiConcluir })
+      .update(payloadTarefa)
       .eq('id', tarefa.id)
       .eq('usuario_id', usuarioLogadoId);
+
+    // Fallback caso a coluna concluida_em_dia ainda não exista na tabela tarefas
+    if (erroTarefa && String(erroTarefa.message || '').includes('concluida_em_dia')) {
+      const fallbackRes = await supabase
+        .from('tarefas')
+        .update({ concluida: vaiConcluir })
+        .eq('id', tarefa.id)
+        .eq('usuario_id', usuarioLogadoId);
+      erroTarefa = fallbackRes.error;
+    }
 
     if (erroTarefa) {
       mostrarAviso(erroTarefa.message || 'Erro ao atualizar missão.');
@@ -905,10 +984,12 @@ export default function App() {
       .from('perfis')
       .update({
         xp: novoXp,
+        xp_dia: novoXpDia,
         xp_semana: novoXpSemana,
         xp_mes: novoXpMes,
         xp_ano: novoXpAno,
         tarefas_concluidas: novasConcluidas,
+        tarefas_dia: novasDia,
         tarefas_semana: novasSemana,
         tarefas_mes: novasMes,
         tarefas_ano: novasAno,
@@ -916,6 +997,7 @@ export default function App() {
         ultima_data_streak: proximaDataStreak,
         marcos_streak_premiados: marcosJaPremiados,
         historico_mensal: historicoAtualizado,
+        dia_id: diaAtual,
         semana_id: semanaAtual,
         mes_id: mesAtual,
         ano_id: anoAtual,
@@ -932,10 +1014,16 @@ export default function App() {
 
     setTarefas((atual) =>
       atual.map((item) =>
-        item.id === tarefa.id ? { ...item, concluida: vaiConcluir } : item
+        item.id === tarefa.id
+          ? {
+              ...item,
+              concluida: vaiConcluir,
+              concluida_em_dia: vaiConcluir ? diaAtual : null
+            }
+          : item
       )
     );
-    setPerfil(normalizarPerfil(perfilSalvo, semanaAtual, mesAtual, anoAtual));
+    setPerfil(normalizarPerfil(perfilSalvo, diaAtual, semanaAtual, mesAtual, anoAtual));
 
     if (vaiConcluir && marcoAlcancado) {
       if (nivelDepois > nivelAntes) {
@@ -952,63 +1040,84 @@ export default function App() {
     } else if (vaiConcluir && subiuStreak) {
       tocarSomConclusao();
       mostrarAviso(
-        `+${tarefa.xp} XP! Streak em ${proximoStreak} ${proximoStreak === 1 ? 'dia' : 'dias'} seguidos.`
+        `+${tarefa.xp} XP hoje! Streak em ${proximoStreak} ${proximoStreak === 1 ? 'dia' : 'dias'} seguidos.`
       );
     } else if (vaiConcluir) {
       tocarSomConclusao();
-      mostrarAviso(`Missão concluída! +${tarefa.xp} XP adicionados.`);
+      mostrarAviso(`Missão concluída! +${tarefa.xp} XP adicionados à pontuação de hoje.`);
     } else {
       mostrarAviso(`Missão reaberta (${tarefa.xp} XP removidos).`);
     }
   };
 
   const removerTarefa = async (tarefa) => {
-    if (!supabase || !usuarioLogadoId || !perfil) return;
+    if (!supabase || !usuarioLogadoId || !perfil || !tarefa?.id) return;
+    if (removendoIdRef.current === tarefa.id) return;
 
-    const { error: erroDelete } = await supabase
-      .from('tarefas')
-      .delete()
-      .eq('id', tarefa.id)
-      .eq('usuario_id', usuarioLogadoId);
+    removendoIdRef.current = tarefa.id;
 
-    if (errorDelete) {
-      mostrarAviso(erroDelete.message || 'Erro ao excluir missão.');
-      return;
-    }
+    try {
+      const { error: erroDelete } = await supabase
+        .from('tarefas')
+        .delete()
+        .eq('id', tarefa.id);
 
-    setTarefas((atual) => atual.filter((item) => item.id !== tarefa.id));
+      if (erroDelete) {
+        mostrarAviso(erroDelete.message || 'Não foi possível excluir a missão.');
+        return;
+      }
 
-    if (tarefa.concluida) {
-      const semanaAtual = obterChaveSegundaFeira();
-      const mesAtual = obterChaveMesLocal();
-      const anoAtual = obterChaveAnoLocal();
-      const perfilBase = normalizarPerfil(perfil, semanaAtual, mesAtual, anoAtual);
+      setTarefas((atual) => atual.filter((item) => item.id !== tarefa.id));
 
-      const { data: perfilSalvo } = await supabase
-        .from('perfis')
-        .update({
-          xp: Math.max(0, (perfilBase.xp ?? 0) - tarefa.xp),
-          xp_semana: Math.max(0, (perfilBase.xp_semana ?? 0) - tarefa.xp),
-          xp_mes: Math.max(0, (perfilBase.xp_mes ?? 0) - tarefa.xp),
-          xp_ano: Math.max(0, (perfilBase.xp_ano ?? 0) - tarefa.xp),
-          tarefas_concluidas: Math.max(0, (perfilBase.tarefas_concluidas ?? 0) - 1),
-          tarefas_semana: Math.max(0, (perfilBase.tarefas_semana ?? 0) - 1),
-          tarefas_mes: Math.max(0, (perfilBase.tarefas_mes ?? 0) - 1),
-          tarefas_ano: Math.max(0, (perfilBase.tarefas_ano ?? 0) - 1),
-          historico_mensal: ajustarHistoricoMensal(
-            perfilBase.historico_mensal,
-            mesAtual,
-            -tarefa.xp,
-            -1
-          ),
-          atualizado_em: new Date().toISOString()
-        })
-        .eq('id', usuarioLogadoId)
-        .select('*')
-        .single();
+      if (tarefa.concluida) {
+        const diaAtual = obterChaveDiaLocal();
+        const semanaAtual = obterChaveSegundaFeira();
+        const mesAtual = obterChaveMesLocal();
+        const anoAtual = obterChaveAnoLocal();
+        const perfilBase = normalizarPerfil(
+          perfil,
+          diaAtual,
+          semanaAtual,
+          mesAtual,
+          anoAtual
+        );
 
-      if (perfilSalvo) {
-        setPerfil(normalizarPerfil(perfilSalvo, semanaAtual, mesAtual, anoAtual));
+        const { data: perfilSalvo } = await supabase
+          .from('perfis')
+          .update({
+            xp: Math.max(0, (perfilBase.xp ?? 0) - tarefa.xp),
+            xp_dia: Math.max(0, (perfilBase.xp_dia ?? 0) - tarefa.xp),
+            xp_semana: Math.max(0, (perfilBase.xp_semana ?? 0) - tarefa.xp),
+            xp_mes: Math.max(0, (perfilBase.xp_mes ?? 0) - tarefa.xp),
+            xp_ano: Math.max(0, (perfilBase.xp_ano ?? 0) - tarefa.xp),
+            tarefas_concluidas: Math.max(0, (perfilBase.tarefas_concluidas ?? 0) - 1),
+            tarefas_dia: Math.max(0, (perfilBase.tarefas_dia ?? 0) - 1),
+            tarefas_semana: Math.max(0, (perfilBase.tarefas_semana ?? 0) - 1),
+            tarefas_mes: Math.max(0, (perfilBase.tarefas_mes ?? 0) - 1),
+            tarefas_ano: Math.max(0, (perfilBase.tarefas_ano ?? 0) - 1),
+            historico_mensal: ajustarHistoricoMensal(
+              perfilBase.historico_mensal,
+              mesAtual,
+              -tarefa.xp,
+              -1
+            ),
+            atualizado_em: new Date().toISOString()
+          })
+          .eq('id', usuarioLogadoId)
+          .select('*')
+          .single();
+
+        if (perfilSalvo) {
+          setPerfil(
+            normalizarPerfil(perfilSalvo, diaAtual, semanaAtual, mesAtual, anoAtual)
+          );
+        }
+      }
+
+      mostrarAviso('Missão excluída.');
+    } finally {
+      if (removendoIdRef.current === tarefa.id) {
+        removendoIdRef.current = null;
       }
     }
   };
@@ -1093,6 +1202,7 @@ export default function App() {
       return;
     }
 
+    const diaAtual = obterChaveDiaLocal();
     const semanaAtual = obterChaveSegundaFeira();
     const mesAtual = obterChaveMesLocal();
     const anoAtual = obterChaveAnoLocal();
@@ -1102,7 +1212,7 @@ export default function App() {
     );
     setAmigos((atual) => [
       ...atual,
-      normalizarPerfil(item.perfil, semanaAtual, mesAtual, anoAtual)
+      normalizarPerfil(item.perfil, diaAtual, semanaAtual, mesAtual, anoAtual)
     ]);
     mostrarAviso(`${item.perfil.nome} entrou para o seu ranking de amigos!`);
   };
@@ -1400,6 +1510,7 @@ export default function App() {
     );
   }
 
+  const diaAtual = obterChaveDiaLocal();
   const semanaAtual = obterChaveSegundaFeira();
   const mesAtual = obterChaveMesLocal();
   const anoAtual = obterChaveAnoLocal();
@@ -1474,6 +1585,8 @@ export default function App() {
             >
               <span>HUD DO JOGADOR</span>
               <span>·</span>
+              <span>Dia {diaAtual}</span>
+              <span>·</span>
               <span>Sem {semanaAtual}</span>
               <span>·</span>
               <span>{mesAtual}</span>
@@ -1508,6 +1621,20 @@ export default function App() {
                 }}
               >
                 LVL {infoPerfil.nivel}
+              </span>
+
+              <span
+                style={{
+                  backgroundColor: 'rgba(34, 197, 94, 0.15)',
+                  border: '1px solid rgba(74, 222, 128, 0.45)',
+                  color: '#4ade80',
+                  fontWeight: 800,
+                  padding: '0.25rem 0.7rem',
+                  borderRadius: '999px',
+                  fontSize: '0.86rem'
+                }}
+              >
+                HOJE: {perfil.xp_dia ?? 0} XP
               </span>
 
               <span
@@ -1548,11 +1675,25 @@ export default function App() {
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+                gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
                 gap: '0.5rem',
                 marginTop: '0.8rem'
               }}
             >
+              <div
+                style={{
+                  backgroundColor: '#090c14',
+                  border: '1px solid rgba(74, 222, 128, 0.35)',
+                  borderRadius: '10px',
+                  padding: '0.45rem 0.65rem',
+                  fontSize: '0.8rem'
+                }}
+              >
+                <div style={{ color: '#4ade80', fontSize: '0.7rem', fontWeight: 700 }}>HOJE</div>
+                <strong style={{ color: '#f8fafc' }}>{perfil.xp_dia ?? 0} XP</strong>{' '}
+                <span style={{ color: '#64748b' }}>({perfil.tarefas_dia ?? 0})</span>
+              </div>
+
               <div
                 style={{
                   backgroundColor: '#090c14',
@@ -1799,7 +1940,9 @@ export default function App() {
               </h2>
               <span style={{ fontSize: '0.82rem', color: '#94a3b8', fontWeight: 600 }}>
                 Ativas: <strong style={{ color: '#f8fafc' }}>{missoesPendentes}</strong> ·
-                Concluídas: <strong style={{ color: '#4ade80' }}>{missoesConcluidas}</strong>
+                Concluídas hoje:{' '}
+                <strong style={{ color: '#4ade80' }}>{missoesConcluidas}</strong> (limpam ao virar o
+                dia)
               </span>
             </div>
 
@@ -1970,7 +2113,7 @@ export default function App() {
                                   color: '#4ade80'
                                 }}
                               >
-                                · Concluída
+                                · Concluída hoje
                               </span>
                             )}
                           </div>
@@ -1981,14 +2124,15 @@ export default function App() {
                         type="button"
                         onClick={() => removerTarefa(tarefa)}
                         style={{
-                          padding: '0.45rem 0.75rem',
+                          padding: '0.45rem 0.78rem',
                           borderRadius: '9px',
-                          border: '1px solid rgba(248, 113, 113, 0.28)',
-                          backgroundColor: 'rgba(185, 28, 28, 0.14)',
+                          border: '1px solid rgba(248, 113, 113, 0.35)',
+                          backgroundColor: 'rgba(185, 28, 28, 0.18)',
                           color: '#fca5a5',
                           fontSize: '0.8rem',
                           fontWeight: 700,
-                          cursor: 'pointer'
+                          cursor: 'pointer',
+                          flexShrink: 0
                         }}
                       >
                         Excluir
@@ -2137,13 +2281,15 @@ export default function App() {
                 <p style={{ margin: 0, color: '#94a3b8', fontSize: '0.88rem' }}>
                   Classificação por:{' '}
                   <strong style={{ color: '#fbbf24' }}>
-                    {tipoRanking === 'total'
-                      ? 'XP Total'
-                      : tipoRanking === 'semana'
-                        ? 'XP da Semana'
-                        : tipoRanking === 'mes'
-                          ? 'XP do Mês'
-                          : 'XP do Ano'}
+                    {tipoRanking === 'dia'
+                      ? 'XP do Dia'
+                      : tipoRanking === 'total'
+                        ? 'XP Total'
+                        : tipoRanking === 'semana'
+                          ? 'XP da Semana'
+                          : tipoRanking === 'mes'
+                            ? 'XP do Mês'
+                            : 'XP do Ano'}
                   </strong>
                   . Clique em um jogador para inspecionar estatísticas.
                 </p>
@@ -2151,6 +2297,7 @@ export default function App() {
 
               <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
                 {[
+                  { id: 'dia', rotulo: 'Dia' },
                   { id: 'total', rotulo: 'Total' },
                   { id: 'semana', rotulo: 'Semana' },
                   { id: 'mes', rotulo: 'Mês' },
@@ -2185,6 +2332,7 @@ export default function App() {
                 const dadosNivel = calcularNivel(jogador.xp);
                 const ehVoce = jogador.id === perfil.id;
                 const selecionado = jogadorSelecionado?.id === jogador.id;
+                const xpD = jogador.xp_dia ?? 0;
                 const xpSem = jogador.xp_semana ?? 0;
                 const xpM = jogador.xp_mes ?? 0;
                 const xpA = jogador.xp_ano ?? 0;
@@ -2265,8 +2413,8 @@ export default function App() {
                           )}
                         </div>
                         <div style={{ fontSize: '0.8rem', color: '#94a3b8', marginTop: '0.15rem' }}>
-                          LVL {dadosNivel.nivel} · Streak {jogador.streak_dias ?? 0}d · Total:{' '}
-                          {jogador.xp ?? 0} XP · Sem: {xpSem} XP · Mês: {xpM} XP · Ano: {xpA} XP
+                          LVL {dadosNivel.nivel} · Streak {jogador.streak_dias ?? 0}d · Hoje: {xpD} XP ·
+                          Total: {jogador.xp ?? 0} XP · Sem: {xpSem} XP · Mês: {xpM} XP · Ano: {xpA} XP
                         </div>
                       </div>
                     </div>
@@ -2294,6 +2442,9 @@ export default function App() {
                           gap: '1rem'
                         }}
                       >
+                        <span>
+                          <strong>Hoje:</strong> {xpD} XP ({jogador.tarefas_dia ?? 0} missões)
+                        </span>
                         <span>
                           <strong>Nível:</strong> {dadosNivel.nivel} (faltam{' '}
                           {dadosNivel.xpFaltante} XP para o LVL {dadosNivel.nivel + 1})
@@ -2584,8 +2735,8 @@ export default function App() {
                           </span>
                         </div>
                         <div style={{ fontSize: '0.78rem', color: '#94a3b8', marginTop: '0.15rem' }}>
-                          Sem: {amigo.xp_semana ?? 0} XP · Mês: {amigo.xp_mes ?? 0} XP · Ano:{' '}
-                          {amigo.xp_ano ?? 0} XP
+                          Hoje: {amigo.xp_dia ?? 0} XP · Sem: {amigo.xp_semana ?? 0} XP · Mês:{' '}
+                          {amigo.xp_mes ?? 0} XP · Ano: {amigo.xp_ano ?? 0} XP
                         </div>
                       </article>
                     );
